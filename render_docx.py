@@ -141,9 +141,12 @@ def render_cv(chosen: dict, facts: dict[str, str], path: pathlib.Path) -> None:
 
 
 def to_pdf(docx: pathlib.Path) -> pathlib.Path | None:
-    """Export through Word itself, so the PDF looks exactly like the Word file. None when Word is unavailable."""
+    """Export through Word itself, so the PDF looks exactly like the Word file. None when Word is unavailable
+    or keeps failing, so one failed export leaves the Word file in place instead of stopping a run."""
+    import time
     try:
         import pythoncom
+        import pywintypes
         import win32com.client
     except ImportError:
         return None
@@ -151,15 +154,23 @@ def to_pdf(docx: pathlib.Path) -> pathlib.Path | None:
     # the page's buttons run this on a worker thread.
     pythoncom.CoInitialize()
     pdf = docx.with_suffix(".pdf")
-    word = win32com.client.DispatchEx("Word.Application")
-    word.Visible = False
-    try:
-        document = word.Documents.Open(str(docx.resolve()), ReadOnly=True)
-        document.SaveAs2(str(pdf.resolve()), FileFormat=17)  # 17 is PDF
-        document.Close(False)
-    finally:
-        word.Quit()
-    return pdf
+    # Word refuses now and then, for example while another export is open, so it is tried three times.
+    for attempt in range(3):
+        try:
+            word = win32com.client.DispatchEx("Word.Application")
+            word.Visible = False
+            try:
+                document = word.Documents.Open(str(docx.resolve()), ReadOnly=True)
+                document.SaveAs2(str(pdf.resolve()), FileFormat=17)  # 17 is PDF
+                document.Close(False)
+                return pdf
+            finally:
+                word.Quit()
+        except pywintypes.com_error as error:
+            failure = error
+            time.sleep(10)
+    print(f"    no PDF for {docx.name}, Word failed three times: {failure}")
+    return None
 
 
 def render_cover(chosen: dict, job: dict, path: pathlib.Path) -> None:

@@ -236,9 +236,14 @@ def link_is_alive(url: str, timeout: float = 12.0) -> bool:
 
 
 def check_links(jobs: list[dict], workers: int = 8) -> dict[str, bool]:
-    """Test every link at once, because doing them in turn would make the report slow."""
+    """Test every link at once, because doing them in turn would make the report slow.
+
+    LinkedIn's links are left out, since dozens of requests at once are what its rate limit answers, and
+    the paced daily read of each job's page (scout.complete) already says whether those jobs are open.
+    """
+    probed = [j for j in jobs if "linkedin.com/" not in (j.get("url") or "")]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return dict(zip((j["id"] for j in jobs), pool.map(lambda j: link_is_alive(j["url"]), jobs)))
+        return dict(zip((j["id"] for j in probed), pool.map(lambda j: link_is_alive(j["url"]), probed)))
 
 
 def esc(text) -> str:
@@ -278,7 +283,7 @@ def sent_form(job: dict) -> str:
     <form class="sent-form" data-id="{esc(job['id'])}" hidden>
       <label>הוגש ב<input type="date" name="sent_at" value="{today}" max="{today}" required></label>
       <label>דרך<select name="channel">{channels}</select></label>
-      <button type="submit">שמור ועבור למעקב</button>
+      <button type="submit">שמור</button>
       <button type="button" class="cancel">ביטול</button>
       <p class="error" hidden></p>
     </form>
@@ -323,7 +328,10 @@ BOARD_FILTERS = [("all", "הכל"), ("comeet", "Comeet"), ("greenhouse", "Greenh
                  ("lever", "Lever"), ("ashby", "Ashby"), ("workable", "Workable"),
                  ("smartrecruiters", "SmartRecruiters"), ("amazon", "Amazon"),
                  ("eightfold", "Eightfold"), ("elbit", "Elbit"), ("bob", "Bob"), ("oracle", "Oracle"), ("google", "Google"), ("apple", "Apple"),
-                 ("devjobs", "DevJobs"), ("techmap", "מפת ההייטק"), ("linkedin", "חיפוש לינקדאין"), ("other", "אחר")]
+                 ("devjobs", "DevJobs"), ("techmap", "מפת ההייטק"), ("linkedin-alert", "התראות לינקדאין"),
+                 ("linkedin", "חיפוש לינקדאין"), ("other", "אחר")]
+# How a LinkedIn job came, as store.linkedin_via names it.
+VIA_LABELS = {"alert": "התראת לינקדאין במייל", "search": "חיפוש לינקדאין", "both": "התראת לינקדאין במייל וחיפוש"}
 # Link fragments that name each system, read before the company list, which only knows where a company was found.
 BOARD_LINKS = [("comeet", "comeet.com/jobs"), ("greenhouse", "greenhouse.io"), ("greenhouse", "gh_jid="),
                ("workday", "myworkdayjobs.com"), ("lever", "lever.co"), ("ashby", "ashbyhq.com"),
@@ -336,7 +344,7 @@ def board_of(job: dict) -> str:
     """The system a job's application goes through, from its link, else from the company list."""
     url = job.get("url") or ""
     if job.get("source") == "linkedin":
-        return "linkedin"
+        return "linkedin-alert" if job.get("via") in ("alert", "both") else "linkedin"
     for board, fragment in BOARD_LINKS:
         if fragment in url:
             return board
@@ -380,6 +388,13 @@ def run_details(details: dict | None, scored: int, passed: int) -> str:
         f'{tmap.get("duplicate", 0)} מהן כפולות של משרה מלוח, {tmap.get("closed", 0)} נסגרו.</td></tr>'
         f'<tr><td>חיפוש לינקדאין</td><td class="num">{search["jobs"]}</td><td class="num">{search["new"]}</td>'
         f'<td>{search_note}</td></tr>')
+    alerts = search.get("alerts") or {}
+    if alerts:
+        rows += (f'<tr><td>התראות לינקדאין במייל</td><td class="num">{alerts.get("listed", 0)}</td>'
+                 f'<td class="num">{alerts.get("first_listed", 0)}</td>'
+                 f'<td>נקראו {alerts.get("mails", 0)} מיילים של התראות, עם {alerts.get("listed", 0)} משרות, '
+                 f'{alerts.get("first_listed", 0)} מהן לא נמצאו קודם. הן נכנסות לרשימה של החיפוש, וממנה נקרא '
+                 f'להן תיאור מלינקדאין.</td></tr>')
 
     rejected = details.get("rejected") or {}
     reasons = "".join(f"<li>{esc(REASON_LABELS.get(reason, reason))}: {count}</li>" for reason, count in rejected.items())
@@ -445,16 +460,20 @@ def job_block(job: dict, is_new: bool, top: bool, alive: bool = True, document: 
     demand = f"{years} שנות ניסיון" if years else "לא צוין ניסיון"
     badges = f'<span class="badge {esc(job["decision"])}">{esc(job["decision"])}</span>'
     if is_new:
-        badges += '<span class="badge fresh">חדשה</span>'
+        age = filter_jobs.days_posted(job)
+        when = {0: "פורסמה היום", 1: "פורסמה אתמול"}.get(age, f"פורסמה לפני {age} ימים" if age is not None else "")
+        badges += f'<span class="badge fresh">חדשה{" · " + when if when else ""}</span>'
     if promoted:
         badges += '<span class="badge promoted">הועלתה ידנית</span>'
     if not alive:
         badges += '<span class="badge dead">קישור שבור</span>'
     badges += age_badge(job)
     # Known only from a list of jobs: the score rests on the title, and the link is the posting.
-    if scout.is_map_job(job):
-        badges += ('<span class="badge map">מחיפוש לינקדאין, בלי תיאור</span>' if job.get("source") == "linkedin"
-                   else '<span class="badge map">מהמפה, בלי תיאור</span>')
+    if job.get("source") == "linkedin":
+        badges += (f'<span class="badge map">{VIA_LABELS[job.get("via") or "search"]}'
+                   f'{", בלי תיאור" if scout.is_map_job(job) else ""}</span>')
+    elif scout.is_map_job(job):
+        badges += '<span class="badge map">מהמפה, בלי תיאור</span>'
     if same_company:
         badges += '<span class="badge same-company">כבר הגשת לחברה הזו</span>'
     # Recruiters see every application to their company on one profile, so two at once needs a choice.
@@ -659,7 +678,9 @@ def render(jobs: list[dict], new_ids: set[str], counts: dict, rubric: str, alive
     removed = [j for j in jobs if j["id"] in dismissed and j["id"] not in applied]
     jobs = [j for j in jobs if j["id"] not in applied and j["id"] not in dismissed]
     companies = {a["company"] for a in applied.values()}
-    shortlist = [j for j in jobs if j["score"] >= counts["threshold"] or j["id"] in promoted]
+    # Put the jobs found in the last run first, since a new posting can close within hours.
+    shortlist = sorted((j for j in jobs if j["score"] >= counts["threshold"] or j["id"] in promoted),
+                       key=lambda j: j["id"] not in new_ids)
     rest = [j for j in jobs if j["score"] < counts["threshold"] and j["id"] not in promoted]
     last_run = (f"ההרצה האחרונה {counts['ran_at']:%d/%m/%Y %H:%M}" if counts.get("ran_at")
                 else f"{datetime.now():%d/%m/%Y %H:%M}")
@@ -731,11 +752,11 @@ def render(jobs: list[dict], new_ids: set[str], counts: dict, rubric: str, alive
         f'<tr><td class="ltr">{esc(j["company"])}</td>'
         f'<td class="ltr"><a href="{esc(j["url"])}" target="_blank" rel="noopener">{esc(j["title"])}</a></td>'
         f'<td>{esc((j.get("location") or "").replace(", Israel", ""))}</td>'
-        f'<td>{"חיפוש לינקדאין" if j.get("source") == "linkedin" else "מפת ההייטק"}</td></tr>'
-        for j in sorted(waiting, key=lambda j: (j.get("source") or "", j["company"].lower(), j["title"])))
+        f'<td>{VIA_LABELS[j.get("via") or "search"] if j.get("source") == "linkedin" else "מפת ההייטק"}</td></tr>'
+        for j in sorted(waiting, key=lambda j: (j.get("source") or "", j.get("via") or "", j["company"].lower(), j["title"])))
     waiting_section = (
         f'<details class="near-box"><summary>ממתינות לתיאור: {len(waiting)} משרות בלי דרישות מלאות</summary>'
-        '<p class="meta">משרות ממפת ההייטק ומחיפוש לינקדאין, מחברות שהאתר שלהן לא נקרא. הן לא מדורגות עד שהתיאור '
+        '<p class="meta">משרות ממפת ההייטק ומלינקדאין (חיפוש או התראה במייל), מחברות שהאתר שלהן לא נקרא. הן לא מדורגות עד שהתיאור '
         'המלא שלהן נמצא, כי ציון לפי כותרת בלבד הוא ניחוש.</p>'
         '<div class="wide-table"><table><thead><tr><th>חברה</th><th>תפקיד</th><th>עיר</th><th>מקור</th></tr></thead>'
         f'<tbody>{waiting_rows}</tbody></table></div></details>'
@@ -864,17 +885,23 @@ def write(db: str, profile_path: str, out: str, threshold: int, open_browser: bo
     alive: dict[str, bool] = {}
     if check and shortlist:
         alive = check_links(shortlist)
-        broken = [j for j in shortlist if not alive[j["id"]]]
+        broken = [j for j in shortlist if not alive.get(j["id"], True)]
         if broken:
             print(f"{len(broken)} of {len(shortlist)} links do not open, flagged in the page:")
             for job in broken:
                 print(f"  {job['company']} - {job['title'][:40]}")
 
     # Open jobs known only by title, within the rules and not yet sent or removed: listed, never scored.
+    # A job whose page was read as closed or gone no longer waits, even when the read ran outside a daily run.
     settled = store.settled_ids(connection)
+    ended = {row[0] for row in connection.execute("SELECT url FROM map_texts WHERE result IN ('closed', 'gone')")}
     waiting = [dict(r) for r in connection.execute("SELECT * FROM jobs WHERE last_seen = ?", (latest,))]
-    waiting = [j for j in waiting if scout.is_map_job(j) and j["id"] not in settled
+    waiting = [j for j in waiting if scout.is_map_job(j) and j["id"] not in settled and j["url"] not in ended
                and filter_jobs.rejection_reason(j, filter_jobs.MAX_YEARS_REQUIRED) is None]
+    via = store.linkedin_via(connection)
+    for job in jobs + closed_jobs + waiting:
+        if job.get("source") == "linkedin":
+            job["via"] = via.get(job["url"], "search")
 
     folder = pathlib.Path("applications")
     docs = {j["id"]: d for j in shortlist if (d := document_for(j, folder))} if folder.is_dir() else {}

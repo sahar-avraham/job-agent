@@ -136,11 +136,22 @@ JUNIOR_DESCRIPTION = re.compile(
     r"\b(entry[- ]level|new grads?|recent (?:cs |computer science )?graduates?"
     r"|no (?:prior |previous )?experience (?:is )?required|student position|graduates? welcome)\b"
     r"|ללא ניסיון|בוגרי תואר טרי", re.I)
+# LinkedIn's own level label, added after a job's text, which recruiters often leave at "Entry level" on postings
+# that ask for years, so it does not count as junior wording.
+LEVEL_LABEL = re.compile(r"Seniority level:[^.]*\.", re.I)
 
 SENIORITY = phrases(SENIORITY_BLOCKLIST)
 ROLES = phrases(ROLE_BLOCKLIST)
 DISCIPLINES = phrases(DISCIPLINE_BLOCKLIST)
 LOW_SCORING = phrases(LOW_SCORING_BLOCKLIST)
+TESTING_WORDS = {"qa", "quality", "test", "tester", "testing", "בודק", "בודקת", "בדיקות", "בדיקה"}
+TESTING_MANUAL_TITLE = re.compile(r"\bmanual\b|ידני", re.I)
+TESTING_CODE_TITLE = re.compile(r"automation|sdet|in test\b|developer|full[\s-]?stack|back[\s-]?end|front[\s-]?end|אוטומציה", re.I)
+TESTING_SOFTWARE_TITLE = re.compile(r"(?<![a-z])(qa|software|sw|בודק|בודקת)(?![a-z])", re.I)
+TESTING_AUTOMATION = re.compile(r"automation|automated test|test framework|testing framework|sdet|אוטומציה", re.I)
+TESTING_TOOLS = re.compile(r"(?<![a-z])(python|java|javascript|typescript|c#|c\+\+|golang|selenium|playwright|cypress|pytest|junit|testng|appium|webdriver|robot framework)(?![a-z])", re.I)
+# Marks a job whose posting text has not been read yet, so a rule on the text can wait for it.
+LISTING_ONLY = "Known from a list of open jobs only"
 # Two kinds that score low unless a word in the title says otherwise, measured 2026-10-08 under the
 # current rubric: algorithm roles that do not say software (13 scored, the highest 42), and embedded or
 # real-time roles that are not junior (17 scored, the highest 48; the two above 50 were junior roles).
@@ -167,21 +178,22 @@ NUMBER_PATTERN = re.compile(
     r"|" + _NUMBER + r"(?:\s+of)?(?:\s+[\w-]+){0,3}\s+experience)", re.I)
 HEBREW_WORDS = re.compile(r"(ניסיון של |לפחות |מינימום )(שנתיים|שנה)")
 
+# A figure is read whole, so the 5 in "1.5-3 years" is not taken for five years; 1.5 counts as one.
 YEARS_PATTERNS = [
     # "5+ years of experience", "3-5 years experience", "1~2 years of proven experience".
-    re.compile(r"(\d{1,2})\s*(?:\+|[-~]\s*\d{1,2})?\s*years?[^.\n]{0,70}?experience", re.I),
+    re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*(?:\+|[-~]\s*\d{1,2})?\s*years?[^.\n]{0,70}?experience", re.I),
     # "experience: at least 4 years", "minimum of 2 years".
-    re.compile(r"\bexperience\b[^.\n]{0,70}?(\d{1,2})\s*\+?\s*years?", re.I),
+    re.compile(r"\bexperience\b[^.\n]{0,70}?(?<![\d.])(\d{1,2})(?:\.\d+)?\s*\+?\s*years?", re.I),
     # "1-3 years in technical support". Many postings never use the word experience,
     # and requiring it missed the demand entirely.
-    re.compile(r"(\d{1,2})\s*(?:\+|[-~]\s*\d{1,2})?\s*years?\s+(?:of\s+)?(?:in|with|working|hands|as)\b", re.I),
-    re.compile(r"(?:at least|minimum of|over)\s+(\d{1,2})\s*years?", re.I),
+    re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*(?:\+|[-~]\s*\d{1,2})?\s*years?\s+(?:of\s+)?(?:in|with|working|hands|as)\b", re.I),
+    re.compile(r"(?:at least|minimum of|over)\s+(?<![\d.])(\d{1,2})(?:\.\d+)?\s*years?", re.I),
     # Hebrew postings: "ניסיון של 3 שנים", "3 שנות ניסיון", "לפחות 4 שנים".
-    re.compile(r"(\d{1,2})\s*\+?\s*(?:-\s*\d{1,2}\s*)?שנ(?:ות|ים)"),
+    re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:-\s*\d{1,2}\s*)?שנ(?:ות|ים)"),
     # "5+ years of production Python", where the word experience never appears.
-    re.compile(r"(\d{1,2})\s*\+?\s*(?:[-–~]\s*\d{1,2}\s*)?years?\s+of\s+(?:[\w/+#.-]+\s+){0,3}", re.I),
+    re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:[-–~]\s*\d{1,2}\s*)?years?\s+of\s+(?:[\w/+#.-]+\s+){0,3}", re.I),
     # "5+ years building security solutions", "5+ years running production".
-    re.compile(r"(\d{1,2})\s*\+?\s*(?:[-–~]\s*\d{1,2}\s*)?years?\s+(?:of\s+)?"
+    re.compile(r"(?<![\d.])(\d{1,2})(?:\.\d+)?\s*\+?\s*(?:[-–~]\s*\d{1,2}\s*)?years?\s+(?:of\s+)?"
                r"(?:building|developing|running|designing|leading|writing|managing|shipping|operating)\b", re.I),
 ]
 
@@ -301,8 +313,24 @@ def requires_other_degree(text: str) -> bool:
     return False
 
 
-def rejection_reason(job: dict, max_years: int) -> str | None:
-    """Return why this job is dropped, or None when it survives every rule."""
+def is_automation_testing(title: str, description: str, title_only: bool) -> bool:
+    """Tell testing work done in code from manual testing, by the title and then the required lines of the posting."""
+    if TESTING_MANUAL_TITLE.search(title):
+        return False
+    if TESTING_CODE_TITLE.search(title):
+        return True
+    software = bool(TESTING_SOFTWARE_TITLE.search(title))
+    if title_only or description.startswith(LISTING_ONLY):
+        return software
+    optional = OPTIONAL_SECTION.search(description)
+    required = [line for line in re.split(r"[\n\r•·]+|(?<=[.;])\s+", description[:optional.start()] if optional else description)
+                if not OPTIONAL_LINE.search(line)]
+    automation = any(TESTING_AUTOMATION.search(line) for line in required)
+    return automation and (software or any(TESTING_TOOLS.search(line) for line in required))
+
+
+def rejection_reason(job: dict, max_years: int, title_only: bool = False) -> str | None:
+    """Return why this job is dropped, or None when it survives every rule. Title_only asks before the text is read."""
     title = job.get("title", "")
     company = job.get("company", "").lower()
     description = job.get("description", "")
@@ -323,7 +351,10 @@ def rejection_reason(job: dict, max_years: int) -> str | None:
     if match := DISCIPLINES.search(title):
         return f"not software ({match.group(1).lower()})"
     if match := LOW_SCORING.search(title):
-        return f"role that scores low ({match.group(1).lower()})"
+        # Keep automation testing, since that work is programming.
+        words = {found.group(1).lower() for found in LOW_SCORING.finditer(title)}
+        if not (words & TESTING_WORDS and is_automation_testing(title, description or "", title_only)):
+            return f"role that scores low ({match.group(1).lower()})"
     if ALGORITHM.search(title) and not SOFTWARE_WORD.search(title):
         return "role that scores low (algorithm role without software)"
     if EMBEDDED.search(title) and not JUNIOR_TITLE.search(title):
@@ -335,7 +366,8 @@ def rejection_reason(job: dict, max_years: int) -> str | None:
         return "support role"
     if STUDENT_ROLE.search(title):
         return "student or intern role"
-    location = job.get("location") or ""
+    # Read hyphens as spaces and curly apostrophes as straight ones, since boards write "Tel-Aviv" and "Be’er Sheva".
+    location = (job.get("location") or "").replace("-", " ").replace("’", "'")
     if OUTSIDE and (match := OUTSIDE.search(location)) and not (INSIDE and INSIDE.search(location)):
         return f"outside the commute area ({match.group(1).lower()})"
     if requires_advanced_degree(description):
@@ -343,7 +375,7 @@ def rejection_reason(job: dict, max_years: int) -> str | None:
     if requires_other_degree(description):
         return "requires a non-computing engineering degree"
 
-    if JUNIOR_TITLE.search(title) or JUNIOR_DESCRIPTION.search(description):
+    if JUNIOR_TITLE.search(title) or JUNIOR_DESCRIPTION.search(LEVEL_LABEL.sub("", description)):
         return None
 
     years = required_years(description)

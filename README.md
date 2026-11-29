@@ -159,9 +159,10 @@ python serve.py
 
 **1. Read.** Open the jobs page. Remove what does not interest you, so it does not come back.
 
-**2. Approve.** Read the drafts of the jobs you want. A job with no draft yet gets one from
-*Prepare CV*. Tick the jobs you are happy with and press *Approve*; the Word and PDF files land
-in `ready\`.
+**2. Check the files.** The daily run tailors a CV for every job above 50, audits it and writes
+its Word and PDF files to `ready\`, up to ten jobs a run (`--files-limit`); when more wait, the
+run's mail says so in its subject. Read the files of the jobs you want. For any job still without
+files, *Prepare CV* writes the draft and *Approve* writes the files.
 
 **3. Apply.** How depends on where the job lives:
 

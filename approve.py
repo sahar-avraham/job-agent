@@ -1,12 +1,13 @@
 """Turn one draft into Word files you stand behind.
 
 Everything in applications/ is a draft. This is the step that makes a document
-ready to send, and it is deliberate rather than automatic for one reason: the
-audit is a model, so it is not perfectly consistent. A document that passed once
-is a document that was not caught that time, which is not the same as clean.
+ready to send. The audit is a model, so it is not perfectly consistent, and a
+document that passed once is one that was not caught that time, so this step
+audits again against today's facts before writing anything.
 
-So approval re-audits, shows you what the employer will read, and only writes the
-Word files after you say yes. What lands in ready/ is what you have read.
+The daily run does this for every job above 50 (make_ready), so the files wait in
+ready/ when the page is opened; they are read there before anything is sent. Run
+by hand, this file shows the draft and asks before writing.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import sys
 
 import claude_cli
 import render_docx
+import store
 import tailor
 
 
@@ -91,6 +93,41 @@ def reaudit(selection: dict, facts: dict[str, str], folder: pathlib.Path, stem: 
     if not problems:
         print("  nothing unsupported found this time")
     return problems
+
+
+def make_ready(connection, identifier: str, job: dict, facts: dict[str, str], drafts: pathlib.Path,
+               ready: pathlib.Path, model: str, note=print) -> bool:
+    """Re-audit one job's draft and write its Word files and PDFs, returning whether they were written.
+
+    A flagged draft is written again once, told what was flagged, and the new one is audited the same way.
+    Every way this ends without files is recorded, so the reason stays on the job's card after the page reloads.
+    """
+    stem = store.job_stem(job, connection) if job else ""
+    selection_file = drafts / f"{stem}.json"
+    if not selection_file.exists():
+        note("    no draft yet, press the other button for this one first")
+        store.record_approval(connection, identifier, ["אין עדיין טיוטה למשרה הזו. לחץ קודם על הכן קורות חיים מותאמים."])
+        return False
+    try:
+        selection = json.loads(selection_file.read_text(encoding="utf-8"))
+        problems = reaudit(selection, facts, drafts, stem, model)
+        if problems:
+            note("    the audit flagged the draft, writing it again without those passages")
+            tailor.write_drafts([job], facts, model, drafts, avoid=problems)
+            selection = json.loads(selection_file.read_text(encoding="utf-8"))
+            problems = reaudit(selection, facts, drafts, stem, model)
+    except Exception as error:
+        note(f"    failed: {str(error)[:160]}")
+        store.record_approval(connection, identifier, [f"הבדיקה לא הושלמה: {str(error)[:160]}. נסה שוב."])
+        return False
+    store.record_approval(connection, identifier, problems)
+    if problems:
+        note("    not written, the rewritten draft was flagged too; the reasons are on the job's card")
+        return False
+    for written in render_docx.render_both(selection["chosen"], facts, selection["job"], ready, stem):
+        note(f"    wrote {written}")
+    # Without the PDF the job still counts as waiting, so the next run tries it again.
+    return (ready / f"{stem}-cv.pdf").is_file()
 
 
 def main() -> int:

@@ -15,6 +15,7 @@ another script or a Claude session reads it without opening the page.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import shutil
@@ -33,6 +34,11 @@ KIND_LABELS = {
 }
 CHANNEL_LABELS = {"site": "אתר החברה", "linkedin": "לינקדאין", "referral": "חבר מביא חבר",
                   "email": "מייל", "other": "אחר"}
+
+# Keep each version of a document sent with several applications once, in a folder beside the sent ones,
+# and let each sent folder name the version it went with in a short list.
+ARCHIVE = "_documents"
+REFERENCES = "documents.txt"
 
 ACTIVE = {"screening", "assessment", "interview", "offer"}
 WAITING = {"sent", "confirmation"}
@@ -78,11 +84,23 @@ details.manual-box summary { cursor:pointer; font-weight:600; color:var(--accent
 """
 
 
+def keep_document(source: pathlib.Path, root: pathlib.Path, kept_as: str) -> pathlib.Path:
+    """Archive one version of a document under the name it was sent as and its content, so sending it again adds no copy."""
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    name = pathlib.Path(kept_as)
+    kept = root / ARCHIVE / f"{name.stem}-{digest}{name.suffix}"
+    if not kept.is_file():
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, kept)
+    return kept
+
+
 def freeze(job: dict, sent_at: str, ready: pathlib.Path, root: pathlib.Path,
            answers: list[dict] | None = None, extra: dict[str, pathlib.Path] | None = None) -> str | None:
     """Copy what was sent and the posting text, because drafts get rewritten and postings get removed.
 
-    extra names other files that went out, such as the transcript, by the name to keep them under.
+    extra names other files that went out, such as the transcript, by the name to keep them under. Those
+    are archived once per version and listed in the folder rather than copied into it.
     """
     name = store.job_stem(job)
     folder = root / f"{sent_at}-{name}"
@@ -94,9 +112,10 @@ def freeze(job: dict, sent_at: str, ready: pathlib.Path, root: pathlib.Path,
     for document in documents:
         if document.is_file():
             shutil.copy2(document, folder / document.name)
-    for kept_as, source in (extra or {}).items():
-        if source.is_file():
-            shutil.copy2(source, folder / kept_as)
+    kept = {kept_as: keep_document(source, root, kept_as) for kept_as, source in (extra or {}).items() if source.is_file()}
+    if kept:
+        (folder / REFERENCES).write_text("".join(f"{kept_as}\t{path.as_posix()}\n" for kept_as, path in kept.items()),
+                                         encoding="utf-8")
     if job.get("description"):
         (folder / "posting.txt").write_text(
             f"{job['company']}\n{job['title']}\n{job['url']}\n\n{job['description']}", encoding="utf-8")
@@ -203,10 +222,17 @@ def app_block(app: dict, today: str, attention: str | None) -> str:
             labels = {"posting.txt": "תיאור המשרה כפי שנשמר", "form-answers.txt": "התשובות בטופס, כקובץ",
                       "transcript.pdf": "גיליון ציונים"}
             for file in sorted(folder.iterdir()):
+                if file.name == REFERENCES:
+                    continue
                 kind = "PDF" if file.suffix == ".pdf" else "Word"
                 label = labels.get(file.name, f"קורות חיים, {kind}" if "-cv." in file.name
                                    else f"מכתב, {kind}" if "cover-letter" in file.name else file.name)
                 links += f'<a href="/{esc(file.as_posix())}" target="_blank" rel="noopener">{label}</a>'
+            references = folder / REFERENCES
+            if references.is_file():
+                for line in references.read_text(encoding="utf-8").splitlines():
+                    kept_as, _, path = line.partition("\t")
+                    links += f'<a href="/{esc(path)}" target="_blank" rel="noopener">{labels.get(kept_as, esc(kept_as))}</a>'
 
     sources = {"standing": "קבועה", "drafted": "טיוטה שאישרת", "you": "הקלדת", "file": "קובץ שצורף"}
     answered = "".join(
@@ -246,7 +272,8 @@ def app_block(app: dict, today: str, attention: str | None) -> str:
 def pending_block(mail: dict, candidates: list[dict]) -> str:
     """One message the mail step could not settle alone, with what it read and the jobs it might be."""
     options = "".join(
-        f'<option value="{esc(c["id"])}">{esc(c["company"])} · {esc(c["title"])}</option>' for c in candidates
+        f'<option value="{esc(c["id"])}">{esc(c["company"])} · {esc(c["title"])}'
+        f'{"" if c.get("applied", True) else " (לא נרשמה הגשה)"}</option>' for c in candidates
     )
     choose = (f'<label>המשרה<select name="job_id"><option value="">בלי קישור למשרה</option>{options}</select></label>'
               if candidates else "")
@@ -275,17 +302,23 @@ def pending_mail(connection) -> str:
         "SELECT * FROM mail_messages WHERE status = 'pending' ORDER BY received_at DESC")]
     if not rows:
         return ""
-    # Only jobs already applied to, since a reply belongs to an application; the likely ones come first.
     jobs = [dict(r) for r in connection.execute(
         "SELECT j.id, a.company, a.title FROM applications a JOIN jobs j ON j.id = a.job_id ORDER BY a.sent_at DESC")]
     blocks = []
     for mail in rows:
         known = (_json.loads(mail["detail"] or "{}").get("candidates") or [])
+        # Only what fits: the applications at the company, then the postings the mail step thought of. The whole
+        # list comes only when nothing fits, since a hundred applications cannot be read through on a card.
         likely = [j for j in jobs if j["id"] in known
                   or (mail["company"] and mail_sync.same_company(j["company"], mail["company"]))]
-        blocks.append(pending_block(mail, likely + [j for j in jobs if j not in likely]))
+        applied = {j["id"] for j in jobs}
+        postings = [{**dict(r), "applied": False} for r in connection.execute(
+            f"SELECT id, company, title FROM jobs WHERE id IN ({','.join('?' for _ in known)})", known)
+            if r["id"] not in applied] if known else []
+        blocks.append(pending_block(mail, (likely + postings) or jobs))
     return ("<h2>מהמייל, מחכה לאישור שלך</h2><p class=\"meta\">הודעות שנראות קשורות להגשה, "
-            "אבל לא היה ברור לאיזו. שום דבר לא נרשם עד שתאשר.</p>" + "".join(blocks))
+            "אבל לא היה ברור לאיזו. שום דבר לא נרשם עד שתאשר. בלי בחירה, ההודעה נרשמת כהגשה חדשה "
+            "בשם החברה והתפקיד שבה.</p>" + "".join(blocks))
 
 
 CATEGORIES = [("all", "הכל"), ("active", "בתהליך"), ("waiting", "ממתינות"),

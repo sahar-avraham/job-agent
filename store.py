@@ -183,6 +183,12 @@ CREATE TABLE IF NOT EXISTS linkedin_found (
     last_seen  TEXT NOT NULL
 );
 
+-- The listed jobs an alert mail named, kept apart since a job keeps the query that listed it first.
+CREATE TABLE IF NOT EXISTS linkedin_alerted (
+    url        TEXT PRIMARY KEY,
+    first_seen TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scout (
     company    TEXT PRIMARY KEY,
     jobs       INTEGER NOT NULL DEFAULT 0,
@@ -321,6 +327,19 @@ def remember_found(connection: sqlite3.Connection, cards: list[dict]) -> int:
              card.get("query", ""), stamp, stamp))
     connection.commit()
     return sum(1 for card in cards if card["url"] not in known)
+
+
+def linkedin_via(connection: sqlite3.Connection) -> dict[str, str]:
+    """How each listed LinkedIn job came, by its link: "alert" from an alert mail, "search" from the search, or "both".
+
+    A job keeps the query that listed it first, so one an alert listed before the search found it counts as the alert's.
+    """
+    alerted = {row[0] for row in connection.execute("SELECT url FROM linkedin_alerted")}
+    out = {}
+    for url, query in connection.execute("SELECT url, query FROM linkedin_found"):
+        searched = query != "alert"
+        out[url] = "both" if searched and url in alerted else ("alert" if url in alerted else "search")
+    return out
 
 
 def found_since(connection: sqlite3.Connection, since: str) -> list[dict]:
@@ -627,6 +646,24 @@ def dismissed_jobs(connection: sqlite3.Connection) -> dict[str, dict]:
         if match:
             out[row["id"]] = match
     return out
+
+
+def add_manual_job(connection: sqlite3.Connection, job: dict) -> str:
+    """Store a job found outside the boards, such as a recruiter's post, so it is scored and tailored like the rest."""
+    latest = connection.execute("SELECT MAX(last_seen) FROM jobs").fetchone()[0]
+    upsert_jobs(connection, [{**job, "source": "manual"}])
+    # It joins the last collection, since the page counts a job seen after it as the only open one.
+    if latest:
+        connection.execute("UPDATE jobs SET last_seen = ? WHERE id = ?", (latest, job_id(job["url"])))
+        connection.commit()
+    return job_id(job["url"])
+
+
+def manual_jobs(connection: sqlite3.Connection) -> list[dict]:
+    """The jobs added by hand and not yet sent or removed; no board lists them, so every run carries them over."""
+    settled = settled_ids(connection)
+    return [{key: row[key] for key in ("company", "title", "location", "url", "description", "posted", "source")}
+            for row in connection.execute("SELECT * FROM jobs WHERE source = 'manual'") if row["id"] not in settled]
 
 
 def promote_job(connection: sqlite3.Connection, job: str) -> None:

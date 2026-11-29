@@ -11,15 +11,21 @@ from __future__ import annotations
 import use_venv  # noqa: F401, must come first: relaunches under .venv when started with another Python
 
 import argparse
+import copy
 import json
 import pathlib
 import random
 import re
+import smtplib
+import ssl
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from datetime import datetime
+from email.message import EmailMessage
 
+import approve
 import catalogue
 import fetch_jobs
 import filter_jobs
@@ -33,11 +39,12 @@ from score_job import MODEL_CLI, score_via_cli
 
 
 def collect(region: str, descriptions: bool = True, connection=None, read_linkedin: bool = True,
-            stats: dict | None = None) -> tuple[list[dict], list[tuple], list[tuple]]:
+            stats: dict | None = None, raw: list | None = None) -> tuple[list[dict], list[tuple], list[tuple]]:
     """Fetch every configured board and return the jobs in the wanted region, the boards that
     failed with their error, and the boards that read. With a database, the Tech Map's jobs then get
     their full text and LinkedIn's search adds its jobs, once every board is read and can tell which
-    of them are duplicates. With stats, what each source gave is noted there."""
+    of them are duplicates. With stats, what each source gave is noted there. With raw, a copy of the boards'
+    jobs from before that step is put there, for LinkedIn's turn after the rest of the run."""
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda entry: fetch_jobs.fetch_company(entry, descriptions), fetch_jobs.COMPANIES))
 
@@ -60,6 +67,10 @@ def collect(region: str, descriptions: bool = True, connection=None, read_linked
         if key not in seen:
             seen.add(key)
             unique.append(asdict(job))
+    if connection is not None:
+        unique += store.manual_jobs(connection)
+    if raw is not None:
+        raw.extend(copy.deepcopy(unique))
     if connection is not None and descriptions:
         unique = scout.complete(unique, connection, read_linkedin, stats)
     if stats is not None:
@@ -147,17 +158,113 @@ def score_jobs(connection, jobs: list[dict], profile: str, rubric: str, model: s
     return scored_ids, failed
 
 
-def write_missing_drafts(connection, shortlist: list[dict], model: str, limit: int) -> None:
-    """Write drafts for the jobs above 50 that lack one, so they are ready when the page is opened."""
-    out = pathlib.Path("applications")
-    drafts = tailor.untailored(connection, shortlist, out)[:limit]
-    if drafts:
-        print(f"\ntailoring {len(drafts)} drafts for jobs above 50 that have none\n")
-        tailor.write_drafts(drafts, tailor.load_facts(pathlib.Path("facts.md")), model, out)
+def summary_text(jobs: list[dict], details: dict, mail: dict | None) -> tuple[str, str]:
+    """The run's mail: the new jobs above 50 first, then only what says jobs or replies may have been missed."""
+    day = f"{datetime.now():%d/%m}"
+    count = {0: "אין משרות חדשות מעל 50", 1: "משרה חדשה אחת מעל 50"}.get(len(jobs), f"{len(jobs)} משרות חדשות מעל 50")
+    lines = [f"{j['score']} · {j['company']} · {j['title']}\n{j['url']}" for j in jobs]
+    run_line = f"בהרצה: {details.get('new', 0)} משרות חדשות, {details.get('scored_new', 0)} מהן קיבלו ציון"
+    if details.get("failed_new"):
+        run_line += f", {details['failed_new']} נכשלו בדירוג"
+    if details.get("over_limit"):
+        run_line += f", {details['over_limit']} מעבר למגבלת הדירוג"
+    lines.append(run_line + ".")
+    if mail and (mail.get("recorded") or mail.get("pending")):
+        lines.append(f"מיילים: {mail.get('recorded', 0)} עדכונים נרשמו, {mail.get('pending', 0)} מחכים לאישורך.")
+    if mail and mail.get("error"):
+        lines.append("בדיקת המיילים נכשלה.")
+    if details.get("linkedin_later"):
+        lines.append("לינקדאין נקרא אחרי המייל הזה, ומשרה חדשה מעל 50 משם תגיע במייל נפרד.")
+    elif details.get("sources", {}).get("linkedin", {}).get("stopped"):
+        lines.append("לינקדאין לא נקרא בהרצה הזו.")
+    subject = f"הרצה {day}: {count}"
+    if details.get("files_left"):
+        lines.append(f"מכסת הקבצים עברה: {details['files_left']} משרות מעל 50 יחכו לקורות חיים ולקבצים להרצה הבאה"
+                     f" (המכסה {details['files_limit']} בהרצה). אפשר להפיק אותן עכשיו מהדף.")
+        subject += " · מכסת הקבצים עברה"
+    if jobs:
+        lines.append("קורות החיים והקבצים נכתבים עכשיו ויופיעו בדף בעוד כמה דקות.")
+    return subject, "\n\n".join(lines)
+
+
+def mail_summary(jobs: list[dict], details: dict, mail: dict | None) -> None:
+    """Mail one short summary of the run to the candidate's own inbox, since a new posting can close within hours.
+
+    Sent before tailoring, which can take minutes more. The mailbox check skips mail from this address,
+    so the summary is never read as a reply from an employer.
+    """
+    if send_mail(*summary_text(jobs, details, mail)):
+        print(f"\nmailed the run summary, {len(jobs)} new jobs above 50")
+
+
+def linkedin_text(jobs: list[dict]) -> tuple[str, str]:
+    """The mail for the new jobs above 50 that LinkedIn's turn found after the run's own mail went out."""
+    count = {1: "משרה חדשה אחת מעל 50"}.get(len(jobs), f"{len(jobs)} משרות חדשות מעל 50")
+    # Each job says whether an alert mail or the search found it, as its card on the page does.
+    lines = [f"{j['score']} · {j['company']} · {j['title']}"
+             f"{' · ' + report.VIA_LABELS[j['via']] if j.get('via') else ''}\n{j['url']}" for j in jobs]
+    lines.append("קורות החיים והקבצים נכתבים עכשיו ויופיעו בדף בעוד כמה דקות.")
+    return f"לינקדאין {datetime.now():%d/%m}: {count}", "\n\n".join(lines)
+
+
+def send_mail(subject: str, body: str) -> bool:
+    """Mail the candidate's own inbox; the mailbox check skips mail from this address."""
+    found = mail_sync.credentials()
+    if found is None:
+        return False
+    address, password = found
+    message = EmailMessage()
+    message["From"] = message["To"] = address
+    message["Subject"] = subject
+    message.set_content(body)
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, context=ssl.create_default_context(), timeout=60) as smtp:
+            smtp.login(address, password)
+            smtp.send_message(message)
+        return True
+    except (smtplib.SMTPException, OSError) as error:
+        print(f"\nmail not sent: {error}", file=sys.stderr)
+        return False
+
+
+DRAFTS, READY = pathlib.Path("applications"), pathlib.Path("ready")
+
+
+def files_waiting(connection, shortlist: list[dict]) -> list[dict]:
+    """The jobs above 50 still without files to send, leaving out any whose draft the audit flagged twice,
+    since it would be flagged again; the button on the page still takes those."""
+    flagged = {identifier for identifier, refusal in store.refused_approvals(connection).items()
+               if any(p.startswith(("unsupported:", "stretched:")) for p in refusal["problems"])}
+    return [j for j in tailor.untailored(connection, shortlist, DRAFTS, for_files=True)
+            if j["id"] not in flagged and not (READY / f"{store.job_stem(j, connection)}-cv.pdf").is_file()]
+
+
+def prepare_files(connection, jobs: list[dict], model: str) -> None:
+    """Tailor a draft for each job that lacks one, then audit it and write its Word files and PDFs, as the
+    approve button does, so every job above 50 is ready to send when the page is opened."""
+    if not jobs:
+        return
+    facts = tailor.load_facts(pathlib.Path("facts.md"))
+    undrafted = [j for j in jobs if not (DRAFTS / f"{store.job_stem(j, connection)}.json").exists()]
+    if undrafted:
+        print(f"\ntailoring {len(undrafted)} drafts for jobs above 50 that have none\n")
+        tailor.write_drafts(undrafted, facts, model, DRAFTS)
+    # A job whose tailoring failed has no draft, and is left for the next run rather than marked as refused.
+    drafted = [j for j in jobs if (DRAFTS / f"{store.job_stem(j, connection)}.json").exists()]
+    print(f"\nwriting the files to send for {len(drafted)} jobs above 50\n")
+    written = 0
+    for index, job in enumerate(drafted, start=1):
+        print(f"[{index}/{len(drafted)}] {job['company']} - {job['title'][:40]}")
+        # One job that fails is left for the next run, so the rest of the run and the page still happen.
+        try:
+            written += approve.make_ready(connection, job["id"], job, facts, DRAFTS, READY, model)
+        except Exception as error:
+            print(f"    failed, left for the next run: {str(error)[:160]}")
+    print(f"\nfiles ready for {written} of {len(jobs)} jobs; the reasons for the rest are on their cards")
 
 
 def retry_model(db: str, profile_path: str, model: str = MODEL_CLI, limit: int = 25, workers: int = 4,
-                tailor_limit: int = 10) -> None:
+                files_limit: int = 10) -> None:
     """Ask the model again about the last collection's unanswered jobs, and put the results on the last run."""
     profile = pathlib.Path(profile_path).read_text(encoding="utf-8")
     rubric = store.rubric_id(profile)
@@ -191,11 +298,68 @@ def retry_model(db: str, profile_path: str, model: str = MODEL_CLI, limit: int =
                              details=json.dumps(details) if details else run["details"])
         print(f"\n{len(scored_ids)} scored, {failed} failed")
 
-        write_missing_drafts(connection, shortlist, model, tailor_limit)
+        prepare_files(connection, files_waiting(connection, shortlist)[:files_limit], model)
         print()
         report.write(db, profile_path, "report.html", 50)
     finally:
         connection.close()
+
+
+def linkedin_after(connection, args, profile: str, rubric: str, raw: list[dict], run: int, first_fresh: set[str]) -> None:
+    """LinkedIn's turn, once the run's mail, files and page are out: its search, the texts of the jobs that wait for
+    them and the check of jobs read before, then the scoring, files and page for what that changed.
+
+    LinkedIn's pages go a minute or more apart and a refusal is waited out, which can take hours, so nothing else
+    in the run waits for it; a new job above 50 found here comes in a mail of its own.
+    """
+    print("\nLinkedIn, after the rest of the run", flush=True)
+    stats: dict = {}
+    jobs = scout.complete(raw, connection, True, stats)
+    fresh = set(store.upsert_jobs(connection, jobs))
+    new_ids = fresh | first_fresh
+    kept = [job for job in jobs if filter_jobs.rejection_reason(job, args.max_years) is None]
+    kept_ids = [store.job_id(job["url"]) for job in kept]
+    settled = store.settled_ids(connection)
+    todo = [job for job in store.unscored(connection, kept_ids, rubric)
+            if store.job_id(job["url"]) not in settled and not scout.is_map_job(job)][: args.limit]
+    scored_ids, failed = score_jobs(connection, todo, profile, rubric, args.model, args.workers)
+    shortlist = store.ranked(connection, rubric, minimum=50, ids=kept_ids)
+    via = store.linkedin_via(connection)
+    found = [{**job, "via": via.get(job["url"])} if job.get("source") == "linkedin" else job
+             for job in shortlist if job["id"] in scored_ids]
+
+    search = stats.get("linkedin", {})
+    print(f"\nLinkedIn: {search.get('asked', 0)} searches, {search.get('pages', 0)} job pages read"
+          + (f", stopped: {search['stopped']}" if search.get("stopped") else "")
+          + f"; {len(scored_ids)} scored, {failed} failed, {len(found)} above 50")
+
+    # The run's record gets LinkedIn's counts, so the page tells the whole run.
+    row = connection.execute("SELECT * FROM runs WHERE id = ?", (run,)).fetchone()
+    details = json.loads(row["details"]) if row and row["details"] else None
+    if details:
+        mine = [j for j in jobs if source_of(j) == "linkedin"]
+        new_kept = {i for i in kept_ids if i in new_ids}
+        details["sources"]["linkedin"] = {**search, "jobs": len(mine),
+                                          "new": sum(1 for j in mine if store.job_id(j["url"]) in new_ids)}
+        details.update(new=details.get("new", 0) + len(fresh),
+                       passed=details.get("passed", 0) + sum(1 for i in kept_ids if i in fresh),
+                       waiting=sum(1 for j in kept if store.job_id(j["url"]) in new_kept
+                                   and scout.is_map_job(j) and store.job_id(j["url"]) not in settled),
+                       scored_new=details.get("scored_new", 0) + len(scored_ids & new_ids),
+                       scored_old=details.get("scored_old", 0) + len(scored_ids - new_ids),
+                       above=details.get("above", 0) + len(found))
+        store.finish_run(connection, run, collected=len(jobs), new_jobs=row["new_jobs"] + len(fresh),
+                         scored=row["scored"] + len(scored_ids), failed=row["failed"] + failed,
+                         details=json.dumps(details))
+
+    if found and not args.no_alert and send_mail(*linkedin_text(found)):
+        print(f"\nmailed LinkedIn's {len(found)} new jobs above 50")
+    if not args.no_tailor:
+        waiting = sorted(files_waiting(connection, shortlist), key=lambda j: j["id"] not in scored_ids)
+        prepare_files(connection, waiting[:args.files_limit], args.model)
+    if not args.no_report:
+        print()
+        report.write(args.db, args.profile, "report.html", 50)
 
 
 def main() -> int:
@@ -214,10 +378,13 @@ def main() -> int:
     parser.add_argument("--no-mail", action="store_true", help="skip reading the mailbox for applications and replies")
     parser.add_argument("--mix", action="store_true", help="take the batch across companies instead of in collection order")
     parser.add_argument("--seed", type=int, default=0, help="makes --mix pick the same batch again")
-    parser.add_argument("--tailor-limit", type=int, default=10, help="most new drafts to tailor in one run")
-    parser.add_argument("--no-tailor", action="store_true", help="skip tailoring drafts for jobs above 50")
+    parser.add_argument("--files-limit", type=int, default=10,
+                        help="most jobs above 50 to tailor and write files for in one run; the mail says when more wait")
+    parser.add_argument("--no-tailor", action="store_true", help="skip writing CVs and files for jobs above 50")
     parser.add_argument("--no-scout", action="store_true", help="skip looking for hiring companies no board reads")
-    parser.add_argument("--no-linkedin", action="store_true", help="look for the Tech Map's job texts on DevJobs only")
+    parser.add_argument("--no-linkedin", action="store_true",
+                        help="skip LinkedIn's turn after the run; the Tech Map's job texts come from DevJobs only")
+    parser.add_argument("--no-alert", action="store_true", help="skip mailing the run summary to your inbox")
     args = parser.parse_args()
 
     if hasattr(sys.stdout, "reconfigure"):
@@ -251,8 +418,11 @@ def main() -> int:
         except Exception as error:
             print(f"scout skipped: {error}", file=sys.stderr)
 
+    # LinkedIn is read after the mail, the files and the page (linkedin_after), since its pages are paced and its
+    # refusals waited out; here the run uses what LinkedIn gave in earlier runs.
     stats: dict = {}
-    jobs, failed, read = collect(args.region, connection=connection, read_linkedin=not args.no_linkedin, stats=stats)
+    raw: list[dict] = []
+    jobs, failed, read = collect(args.region, connection=connection, read_linkedin=False, stats=stats, raw=raw)
     store.record_board_health(connection, failed, read)
     fresh = store.upsert_jobs(connection, jobs)
     print(f"collected {len(jobs)} positions in {args.region}, {len(fresh)} of them new")
@@ -260,8 +430,9 @@ def main() -> int:
     kept = [job for job in jobs if filter_jobs.rejection_reason(job, args.max_years) is None]
     print(f"{len(kept)} passed the hard rules")
 
+    mail_counts = None
     if not args.no_mail and not args.dry_run:
-        mail_sync.sync(connection, args.model)
+        mail_counts = mail_sync.sync(connection, args.model)
 
     # A job already sent or removed by hand is never scored, so its model call is not spent.
     settled = store.settled_ids(connection)
@@ -317,14 +488,25 @@ def main() -> int:
     if not shortlist:
         print("  nothing above 50 this time")
 
-    # Approval stays a click on the page, since it is where the drafts are read before anything is sent.
-    if not args.no_tailor:
-        write_missing_drafts(connection, shortlist, args.model, args.tailor_limit)
+    # The jobs found in this run first, since a new posting can close within hours.
+    waiting = [] if args.no_tailor else \
+        sorted(files_waiting(connection, shortlist), key=lambda j: j["id"] not in scored_ids)
+    if len(waiting) > args.files_limit:
+        print(f"\n{len(waiting)} jobs above 50 wait for files, {args.files_limit} are done in this run")
+    if not args.no_alert:
+        mail_summary([job for job in shortlist if job["id"] in scored_ids],
+                     {**details, "files_left": max(0, len(waiting) - args.files_limit), "files_limit": args.files_limit,
+                      "linkedin_later": not args.no_linkedin},
+                     mail_counts)
+
+    prepare_files(connection, waiting[:args.files_limit], args.model)
 
     if not args.no_report:
         print()
         report.write(args.db, args.profile, "report.html", 50, args.open)
 
+    if not args.no_linkedin:
+        linkedin_after(connection, args, profile, rubric, raw, run, fresh_ids)
     return 0
 
 

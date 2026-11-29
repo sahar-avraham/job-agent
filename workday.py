@@ -130,7 +130,7 @@ def worth_reading(title: str) -> bool:
     try:
         import filter_jobs
         return filter_jobs.rejection_reason({"title": title, "company": "", "description": ""},
-                                            filter_jobs.MAX_YEARS_REQUIRED) is None
+                                            filter_jobs.MAX_YEARS_REQUIRED, title_only=True) is None
     except Exception:
         return True
 

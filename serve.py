@@ -161,9 +161,8 @@ def run_tailor(ids: list[str], options) -> None:
 
 
 def run_approve(ids: list[str], options) -> None:
-    """Turn selected drafts into Word files, re-checking each one first."""
+    """Turn selected drafts into Word files and PDFs, re-checking each one first."""
     import approve
-    import render_docx
 
     facts = tailor.load_facts(pathlib.Path(options.facts))
     drafts = pathlib.Path(options.drafts)
@@ -174,34 +173,8 @@ def run_approve(ids: list[str], options) -> None:
 
     for index, identifier in enumerate(ids, start=1):
         job = jobs.get(identifier, {})
-        stem = store.job_stem(job, connection) if job else ""
-        selection_file = drafts / f"{stem}.json"
         note(f"[{index}/{len(ids)}] {job.get('company','')} - {str(job.get('title',''))[:40]}")
-        # Every way this ends without files is recorded, since the page reloads and the log above goes with it.
-        if not selection_file.exists():
-            note("    no draft yet, press the other button for this one first")
-            store.record_approval(connection, identifier, ["אין עדיין טיוטה למשרה הזו. לחץ קודם על הכן קורות חיים מותאמים."])
-            continue
-
-        try:
-            selection = json.loads(selection_file.read_text(encoding="utf-8"))
-            problems = approve.reaudit(selection, facts, drafts, stem, options.model)
-            # A flagged draft is written again once, told what was flagged, and the new one is audited the same way.
-            if problems:
-                note("    the audit flagged the draft, writing it again without those passages")
-                tailor.write_drafts([job], facts, options.model, drafts, avoid=problems)
-                selection = json.loads(selection_file.read_text(encoding="utf-8"))
-                problems = approve.reaudit(selection, facts, drafts, stem, options.model)
-        except Exception as error:
-            note(f"    failed: {str(error)[:160]}")
-            store.record_approval(connection, identifier, [f"הבדיקה לא הושלמה: {str(error)[:160]}. נסה שוב."])
-            continue
-        store.record_approval(connection, identifier, problems)
-        if problems:
-            note("    not written, the rewritten draft was flagged too; the reasons are on the job's card")
-            continue
-        for written in render_docx.render_both(selection["chosen"], facts, selection["job"], ready, stem):
-            note(f"    wrote {written}")
+        approve.make_ready(connection, identifier, job, facts, drafts, ready, options.model, note)
 
 
 MAIL_FRESH_MINUTES = 60
@@ -272,6 +245,7 @@ def upload_folder(job_id: str, options) -> dict:
     files = {f"{name} - CV.pdf": ready / f"{stem}-cv.pdf",
              f"{name} - Cover Letter.pdf": ready / f"{stem}-cover-letter.pdf",
              f"{name} - Transcript.pdf": forms.TRANSCRIPT}
+    files.update({f"{name} - {doc.name}": doc for doc in sorted(forms.DOCUMENTS.glob("*.pdf"))})
     if not files[f"{name} - CV.pdf"].is_file():
         return {"error": "אין קבצים מאושרים למשרה הזו, אשר והפק קודם"}
     # Windows drops a trailing space or dot from a folder name, so a name cut there is trimmed after the cut.

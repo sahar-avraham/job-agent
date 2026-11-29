@@ -46,7 +46,7 @@ class Tailored(BaseModel):
     headline_id: str = Field(description="Id of the headline that best matches the role.")
     summary_ids: list[str] = Field(description="Two or three summary line ids, in the order to print them.")
     experience_ids: list[str] = Field(description="Line ids of the previous role to keep, best first. May be empty for a pure development role.")
-    project_ids: list[str] = Field(description="Project line ids to keep, best first, at most seven.")
+    project_ids: list[str] = Field(description="Project line ids to keep, best first, at most eight.")
     skill_ids: list[str] = Field(description="Skill ids this posting uses or that support the headline; a small core prints anyway, so list only what is relevant.")
     education_ids: list[str] = Field(description="Course ids (G lines) worth listing for this posting, best first, at most four, and any other education line the rules allow for this posting; empty when none fits. The degree and languages print on their own.")
     lead_with: Literal["experience", "projects"] = Field(description="Which section to print first, whichever the posting values more.")
@@ -420,22 +420,24 @@ def write_drafts(jobs: list[dict], facts: dict[str, str], model: str, out: pathl
     return blocked
 
 
-def untailored(connection, jobs: list[dict], out: pathlib.Path) -> list[dict]:
+def untailored(connection, jobs: list[dict], out: pathlib.Path, for_files: bool = False) -> list[dict]:
     """The jobs still worth a draft: no draft yet, not sent or removed, and still within today's hard rules.
 
     A company already applied to is left out too, since another job there is almost always removed
     as a duplicate; two unsent jobs at one company both get a draft, and the one not sent is the cost.
+    For_files keeps both those and the jobs that already have a draft, since the daily run writes
+    files for every job above 50.
     """
     settled = store.settled_ids(connection)
     # Read from every application, since one recorded from mail may not be linked to a stored job, and
     # matched by words, since an application may carry a fuller name than the board gives.
-    applied = [row[0] for row in connection.execute("SELECT company FROM applications")]
+    applied = [] if for_files else [row[0] for row in connection.execute("SELECT company FROM applications")]
     return [j for j in jobs if j["id"] not in settled
             and not any(mail_sync.same_company(j["company"], name) for name in applied)
             and filter_jobs.rejection_reason(j, filter_jobs.MAX_YEARS_REQUIRED) is None
             # A job known only from the Tech Map's list has no requirements to tailor to.
             and not scout.is_map_job(j)
-            and not (out / f"{store.job_stem(j, connection)}.txt").exists()]
+            and (for_files or not (out / f"{store.job_stem(j, connection)}.txt").exists())]
 
 
 def main() -> int:

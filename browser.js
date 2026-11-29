@@ -115,7 +115,13 @@
     })
       .then((r) => r.json().then((data) => ({ ok: r.ok, data })))
       .then(({ ok, data }) => {
-        if (ok) return (location.href = "/tracking");
+        if (ok) {
+          // Drop the recorded job's card and stay on the page, so the next job is right there.
+          const card = form.closest(".job");
+          card.querySelector(".pick").checked = false;
+          card.remove();
+          return refresh();
+        }
         error.textContent = data.error || "השמירה נכשלה";
         error.hidden = false;
         save.disabled = false;

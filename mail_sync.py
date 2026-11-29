@@ -35,6 +35,7 @@ import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from email.policy import default as default_policy
 from email.utils import parsedate_to_datetime
 from typing import Literal
@@ -289,16 +290,23 @@ def record(connection: sqlite3.Connection, mail: dict, reading: dict, job: str |
     company, title = reading["company"].strip(), reading["job_title"].strip()
 
     application = None
-    rows = connection.execute("SELECT * FROM applications WHERE id = ?", (application_id,)) if application_id         else connection.execute("SELECT * FROM applications")
-    for row in rows:
-        if application_id:
-            application = dict(row)
-            break
-        if (job and row["job_id"] == job) or (
-            same_company(row["company"], company) and (not title or title_similarity(row["title"], title) >= 0.5)
-        ):
-            application = dict(row)
-            break
+    rows = [dict(row) for row in (
+        connection.execute("SELECT * FROM applications WHERE id = ?", (application_id,)) if application_id
+        else connection.execute("SELECT * FROM applications"))]
+    if application_id:
+        application = rows[0] if rows else None
+    else:
+        # The job chosen wins over the company: with two applications at one company and a mail that names no
+        # title, the first one at the company is not the one meant.
+        by_job = [row for row in rows if job and row["job_id"] == job]
+        by_name = [row for row in rows if same_company(row["company"], company)
+                   and (not title or title_similarity(row["title"], title) >= 0.5)]
+        if by_job:
+            application = by_job[0]
+        elif len(by_name) == 1 or (by_name and title):
+            application = by_name[0]
+        elif by_name:
+            raise LookupError("more than one application at this company")
 
     if application is None:
         frozen = None
@@ -353,6 +361,15 @@ def decide(connection: sqlite3.Connection, mail: dict, reading: Reading) -> tupl
         open_ones = [a for a in applications if stages.get(a["id"]) not in ("rejection", "withdrawn", "closed")]
         if len(open_ones) == 1:
             chosen = open_ones[0]
+    # A confirmation comes right after a submission, so when it names no title it is the one application at the
+    # company sent in the two weeks before it that has no confirmation yet.
+    if chosen is None and reading.kind == "confirmation" and not reading.job_title.strip():
+        confirmed = {row[0] for row in connection.execute("SELECT application_id FROM events WHERE kind = 'confirmation'")}
+        day = date.fromisoformat(mail["received_at"][:10])
+        fresh = [a for a in applications if a["id"] not in confirmed
+                 and 0 <= (day - date.fromisoformat(a["sent_at"][:10])).days <= 14]
+        if len(fresh) == 1:
+            chosen = fresh[0]
     job = chosen["job_id"] if chosen else None
     if chosen is None and len(applications) > 1 and not reading.job_title.strip():
         return "pending", None, None, json.dumps({"why": "more than one application at this company"})
