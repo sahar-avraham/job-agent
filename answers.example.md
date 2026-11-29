@@ -23,6 +23,18 @@ with its application, so you can see what each company was told.
 - available to start: immediately
 - notice period: none
 
+## Education and languages
+
+Names separated by commas are tried in order, since each form lists the same degree its own way.
+
+- school: Example University
+- school, short name: Example
+- degree names: Bachelor's Degree, B.Sc
+- field of study names: Software Engineering
+- English: native
+- French: high level
+- French spoken:
+
 ## Preferences
 
 - expected salary, gross monthly in ILS:

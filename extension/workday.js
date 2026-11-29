@@ -274,11 +274,11 @@
         if (text(panel, "schoolName", e.school)) filled.push(e.school);
         const degree = panel.querySelector('[data-automation-id="formField-degree"] button');
         if (degree && /select one/i.test(degree.innerText)) {
-          await choose(degree, ["Bachelor of Science", e.degree, "B.Sc", "B.S.", "BSc", "Bachelor's", "Bachelor"]);
+          await choose(degree, e.degrees || [e.degree]);
         }
         const study = panel.querySelector('[data-automation-id="formField-fieldOfStudy"]');
         if (study && !study.querySelector('[data-automation-id^="selectedItem"]')) {
-          await search(study, [e.field, "Computer and Information Science", "Computer"]);
+          await search(study, e.fields || [e.field]);
         }
         text(panel, "gradeAverage", experience.gpa);
         await monthYear(panel, "firstYearAttended", e.from_month, e.from_year);

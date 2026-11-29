@@ -32,6 +32,8 @@ API_HOSTS = {"boards-api.greenhouse.io": "job-boards.greenhouse.io",
 JOB_NUMBER = re.compile(r"(?:gh_jid=|/jobs/|[?&]token=)(\d{5,})")
 BOARD_IN_URL = re.compile(r"greenhouse\.io/(?:embed/job_app\?for=)?([a-z0-9_-]+)(?:/jobs|&)", re.I)
 TRANSCRIPT = pathlib.Path("Grades.pdf")
+# Other documents an employer may ask for, each PDF here copied into the upload folder under its own name.
+DOCUMENTS = pathlib.Path("documents")
 KINDS = {"input_text": "text", "textarea": "textarea", "multi_value_single_select": "select",
          "multi_value_multi_select": "multiselect", "input_file": "file"}
 
@@ -220,7 +222,9 @@ def standing_answer(label: str, kind: str, options: list[str], answers: dict[str
     if re.search(r"relocat", text):
         return choose("yes")
     if re.search(r"languages", text):
-        return (["Hebrew", "English"] if kind == "multiselect" else "Hebrew (native), English (high level)"), "standing"
+        spoken = [name for name in LANGUAGES if answers.get(name.lower())]
+        return (spoken if kind == "multiselect"
+                else ", ".join(f"{name} ({answers[name.lower()]})" for name in spoken)), "standing"
     if re.search(r"gender|hispanic|latino|race|ethnicity|veteran|disability", text):
         return choose("decline", "i don't wish", "i do not wish", "prefer not", "i don't want")
     if re.search(r"accessib|accommodat|referr", text):
@@ -408,33 +412,41 @@ def experience_for(job: dict) -> dict:
         parts = [part.strip() for part in facts.get(header, "").split("|")]
         if len(parts) >= 2:
             work.append({"title": parts[0], "company": parts[1], **dates(dated), "description": bullets(prefix)})
-    # The school and degree come from answers.md, like every other personal detail, never from the code.
+    # The school, degree and field come from answers.md, like every other personal detail, never from the code.
     answers = load_answers()
-    education = [{"school": answers.get("school", ""), "degree": "Bachelor's Degree",
-                  "field": answers.get("field of study", "Computer Science"), **dates("D3")}]
+    degrees, fields = names_in(answers, "degree names"), names_in(answers, "field of study names")
+    education = [{"school": answers.get("school", ""), "degree": (degrees or [""])[0], "degrees": degrees,
+                  "field": (fields or [""])[0], "fields": fields, **dates("D3")}]
     return {"work": work, "education": education, "gpa": answers.get("gpa or final average", ""),
             "languages": languages_for(answers), "skills": skills_for(job, facts)}
 
 
+LANGUAGES = ("Hebrew", "English", "Arabic", "Russian", "French", "Spanish")
 # Proficiency names differ by company; each language gets the acceptable ones in order, best first.
 NATIVE_LEVELS = ["Native", "Native or bilingual", "Mother tongue", "Fluent", "Expert", "Advanced", "Proficient"]
 HIGH_LEVELS = ["Fluent", "Advanced", "Proficient", "Professional working", "Full professional", "Very good",
                "Working", "Good"]
-# Spoken English is put one step below written, as the candidate asked on 2026-10-06.
+# Ticked for a language whose spoken level answers.md puts below its written one, in a "<language> spoken" line.
 SPOKEN_LEVELS = ["Working", "Professional working", "Advanced", "Very good", "Good", "Intermediate", "Conversational"]
 
 
 def languages_for(answers: dict[str, str]) -> list[dict]:
     """The languages section of answers.md as form entries: a native one is ticked as fluent."""
     out = []
-    for name in ("Hebrew", "English", "Arabic", "Russian", "French", "Spanish"):
+    for name in LANGUAGES:
         level = answers.get(name.lower(), "")
         if not level:
             continue
         native = level.lower().startswith("native")
+        lower = answers.get(f"{name.lower()} spoken")
         out.append({"name": name, "native": native, "levels": NATIVE_LEVELS if native else HIGH_LEVELS,
-                    "spoken": NATIVE_LEVELS if native else SPOKEN_LEVELS})
+                    "spoken": NATIVE_LEVELS if native else SPOKEN_LEVELS if lower else HIGH_LEVELS})
     return out
+
+
+def names_in(answers: dict[str, str], key: str) -> list[str]:
+    """A comma separated answer as the names to try in order, since each form lists the same thing its own way."""
+    return [name.strip() for name in answers.get(key, "").split(",") if name.strip()]
 
 
 def skills_for(job: dict, facts: dict[str, str]) -> list[str]:
@@ -514,9 +526,9 @@ def plan_for(connection, job: dict, ready: pathlib.Path) -> dict:
     # true answer when the board's list does not have it, and nothing else is ever substituted.
     school = answers.get("school", "")
     for key, search, label, candidates in (
-            ("school--0", "schools", "School", [school, re.sub(r"^the |,? of israel$", "", school, flags=re.I), "Other"]),
-            ("degree--0", "degrees", "Degree", ["Bachelor's Degree"]),
-            ("discipline--0", "disciplines", "Discipline", ["Computer Science"])):
+            ("school--0", "schools", "School", [school, answers.get("school, short name", ""), "Other"]),
+            ("degree--0", "degrees", "Degree", names_in(answers, "degree names")),
+            ("discipline--0", "disciplines", "Discipline", names_in(answers, "field of study names"))):
         fields.append({"id": key, "label": label, "kind": "education", "search": search, "required": False,
                        "options": [], "value": [c for c in candidates if c], "source": "standing"})
     return {"job_id": job["id"], "company": job["company"], "title": job["title"],
